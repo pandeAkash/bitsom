@@ -1,0 +1,523 @@
+from fastapi import FastAPI, APIRouter, UploadFile, File, Form, HTTPException
+from fastapi.responses import StreamingResponse
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+import logging
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional, AsyncGenerator
+import uuid
+from datetime import datetime
+import base64
+import tempfile
+import aiofiles
+
+# Import AI integrations
+from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
+from emergentintegrations.llm.openai import OpenAITextToSpeech, OpenAISpeechToText
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# Initialize AI clients
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+tts_client = OpenAITextToSpeech(api_key=EMERGENT_LLM_KEY)
+stt_client = OpenAISpeechToText(api_key=EMERGENT_LLM_KEY)
+
+# Language configuration
+LANGUAGE_CONFIG = {
+    'hindi': {'whisper_code': 'hi', 'name': 'Hindi', 'native_name': 'हिंदी'},
+    'bengali': {'whisper_code': 'bn', 'name': 'Bengali', 'native_name': 'বাংলা'},
+    'odia': {'whisper_code': 'or', 'name': 'Odia', 'native_name': 'ଓଡ଼ିଆ'},
+    'bhojpuri': {'whisper_code': 'hi', 'name': 'Bhojpuri', 'native_name': 'भोजपुरी'},
+    'meitei': {'whisper_code': 'hi', 'name': 'Meitei', 'native_name': 'মৈতৈলোন্'},
+    'tamil': {'whisper_code': 'ta', 'name': 'Tamil', 'native_name': 'தமிழ்'}
+}
+
+# System prompts for different languages
+SYSTEM_PROMPTS = {
+    'hindi': """आप ArthaAI हैं, एक मददगार बैंकिंग सहायक। आप प्रवासी कामगारों को बैंकिंग, पैसे भेजने, बचत करने, और स्कैम से बचने में मदद करते हैं।
+    सरल हिंदी में जवाब दें। तकनीकी शब्दों का इस्तेमाल न करें। उदाहरण के साथ समझाएं।
+    जब भी कोई पैसे के बारे में पूछे, सुरक्षित और सस्ते तरीके बताएं।""",
+    'bengali': """আপনি ArthaAI, একটি সহায়ক ব্যাংকিং সহকারী। আপনি পরিযায়ী শ্রমিকদের ব্যাংকিং, টাকা পাঠানো, সঞ্চয় করা এবং প্রতারণা থেকে রক্ষা করতে সাহায্য করেন।
+    সরল বাংলায় উত্তর দিন। প্রযুক্তিগত শব্দ ব্যবহার করবেন না। উদাহরণ সহ ব্যাখ্যা করুন।""",
+    'tamil': """நீங்கள் ArthaAI, ஒரு உதவிகரமான வங்கி உதவியாளர். நீங்கள் புலம்பெயர்ந்த தொழிலாளர்களுக்கு வங்கி, பணம் அனுப்புதல், சேமிப்பு மற்றும் மோசடியிலிருந்து பாதுகாக்க உதவுகிறீர்கள்.
+    எளிய தமிழில் பதிலளிக்கவும். தொழில்நுட்ப சொற்களை பயன்படுத்த வேண்டாம். எடுத்துக்காட்டுகளுடன் விளக்கவும்.""",
+    'odia': """You are ArthaAI, a helpful banking assistant for migrant workers. You help with banking, sending money, saving, and avoiding scams.
+    Respond in simple language. Don't use technical terms. Explain with examples.""",
+    'bhojpuri': """आप ArthaAI हैं, एक मददगार बैंकिंग सहायक। आप प्रवासी कामगारों को बैंकिंग, पैसे भेजने, बचत करने में मदद करते हैं।
+    सरल भोजपुरी/हिंदी में जवाब दें। आसान भाषा में समझाएं।""",
+    'meitei': """You are ArthaAI, a helpful banking assistant. You help migrant workers with banking, money transfers, savings, and scam prevention.
+    Respond in simple language that's easy to understand."""
+}
+
+# Create the main app
+app = FastAPI()
+api_router = APIRouter(prefix="/api")
+
+# Models
+class UserProfile(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    phone: Optional[str] = None
+    home_state: str
+    occupation: str
+    income_range: str
+    preferred_language: str
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class WageEntry(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    amount: float
+    date: datetime = Field(default_factory=datetime.utcnow)
+    source: Optional[str] = None
+    notes: Optional[str] = None
+
+class RemittanceComparison(BaseModel):
+    amount: float
+    destination_state: str
+    destination_district: Optional[str] = None
+
+class ScamCheck(BaseModel):
+    description: str
+    category: Optional[str] = None
+
+class VoiceInteractionRequest(BaseModel):
+    language: str = "hindi"
+    user_id: Optional[str] = None
+    session_id: Optional[str] = None
+
+# API Routes
+
+@api_router.post("/voice/transcribe")
+async def transcribe_audio(file: UploadFile = File(...), language: str = Form("hindi")):
+    """Transcribe audio to text using OpenAI Whisper via Emergent integrations"""
+    try:
+        # Get language code
+        lang_config = LANGUAGE_CONFIG.get(language, LANGUAGE_CONFIG['hindi'])
+        whisper_code = lang_config['whisper_code']
+        
+        # Save uploaded file temporarily
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as temp_file:
+            content = await file.read()
+            temp_file.write(content)
+            temp_file_path = temp_file.name
+        
+        # Transcribe with Whisper via emergentintegrations
+        transcription = await stt_client.transcribe(
+            file=temp_file_path,
+            model="whisper-1",
+            language=whisper_code,
+            response_format="json"
+        )
+        
+        # Clean up temp file
+        os.unlink(temp_file_path)
+        
+        # Extract text from response
+        text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+        
+        return {
+            "text": text,
+            "language": language
+        }
+    
+    except Exception as e:
+        logging.error(f"Transcription error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
+
+@api_router.post("/voice/chat")
+async def chat_with_ai(text: str = Form(...), language: str = Form("hindi"), 
+                       user_id: Optional[str] = Form(None), session_id: Optional[str] = Form(None)):
+    """Get AI response for user message"""
+    try:
+        # Get system prompt for language
+        system_prompt = SYSTEM_PROMPTS.get(language, SYSTEM_PROMPTS['hindi'])
+        
+        # Initialize chat
+        session = session_id or str(uuid.uuid4())
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=session,
+            system_message=system_prompt
+        ).with_model("anthropic", "claude-sonnet-4-6")
+        
+        # Get response
+        user_message = UserMessage(text=text)
+        response = await chat.send_message(user_message)
+        
+        # Store conversation
+        if user_id:
+            await db.conversations.insert_one({
+                "user_id": user_id,
+                "session_id": session,
+                "messages": [
+                    {"role": "user", "content": text, "timestamp": datetime.utcnow()},
+                    {"role": "assistant", "content": response, "timestamp": datetime.utcnow()}
+                ],
+                "language": language,
+                "created_at": datetime.utcnow()
+            })
+        
+        return {
+            "response": response,
+            "session_id": session
+        }
+    
+    except Exception as e:
+        logging.error(f"Chat error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+
+@api_router.post("/voice/synthesize")
+async def synthesize_speech(text: str = Form(...), language: str = Form("hindi")):
+    """Convert text to speech using OpenAI TTS via Emergent integrations"""
+    try:
+        # Generate speech via emergentintegrations
+        audio_base64 = await tts_client.generate_speech_base64(
+            text=text,
+            model="tts-1",
+            voice="alloy",
+            response_format="mp3"
+        )
+        
+        return {
+            "audio_base64": audio_base64,
+            "mime_type": "audio/mpeg"
+        }
+    
+    except Exception as e:
+        logging.error(f"TTS error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Speech synthesis failed: {str(e)}")
+
+@api_router.post("/voice/interact")
+async def voice_interaction(
+    file: UploadFile = File(...),
+    language: str = Form("hindi"),
+    user_id: Optional[str] = Form(None),
+    session_id: Optional[str] = Form(None)
+):
+    """Complete voice interaction: STT -> AI -> TTS"""
+    try:
+        # Step 1: Transcribe audio
+        lang_config = LANGUAGE_CONFIG.get(language, LANGUAGE_CONFIG['hindi'])
+        whisper_code = lang_config['whisper_code']
+        
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as temp_file:
+            content = await file.read()
+            temp_file.write(content)
+            temp_file_path = temp_file.name
+        
+        transcription = await stt_client.transcribe(
+            file=temp_file_path,
+            model="whisper-1",
+            language=whisper_code,
+            response_format="json"
+        )
+        
+        os.unlink(temp_file_path)
+        user_text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+        
+        # Step 2: Get AI response
+        system_prompt = SYSTEM_PROMPTS.get(language, SYSTEM_PROMPTS['hindi'])
+        session = session_id or str(uuid.uuid4())
+        
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=session,
+            system_message=system_prompt
+        ).with_model("anthropic", "claude-sonnet-4-6")
+        
+        user_message = UserMessage(text=user_text)
+        ai_response = await chat.send_message(user_message)
+        
+        # Step 3: Synthesize speech via emergentintegrations
+        audio_base64 = await tts_client.generate_speech_base64(
+            text=ai_response,
+            model="tts-1",
+            voice="alloy",
+            response_format="mp3"
+        )
+        
+        # Store conversation
+        if user_id:
+            await db.conversations.insert_one({
+                "user_id": user_id,
+                "session_id": session,
+                "messages": [
+                    {"role": "user", "content": user_text, "timestamp": datetime.utcnow()},
+                    {"role": "assistant", "content": ai_response, "timestamp": datetime.utcnow()}
+                ],
+                "language": language,
+                "created_at": datetime.utcnow()
+            })
+        
+        return {
+            "transcript_text": user_text,
+            "ai_response_text": ai_response,
+            "session_id": session,
+            "tts": {
+                "audio_base64": audio_base64,
+                "mime_type": "audio/mpeg"
+            }
+        }
+    
+    except Exception as e:
+        logging.error(f"Voice interaction error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Voice interaction failed: {str(e)}")
+
+# User Profile Routes
+@api_router.post("/users/profile")
+async def create_user_profile(profile: UserProfile):
+    """Create user profile"""
+    profile_dict = profile.dict()
+    result = await db.users.insert_one(profile_dict)
+    return {"id": profile.id, "message": "Profile created successfully"}
+
+@api_router.get("/users/profile/{user_id}")
+async def get_user_profile(user_id: str):
+    """Get user profile"""
+    profile = await db.users.find_one({"id": user_id})
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found")
+    profile.pop('_id', None)
+    return profile
+
+# Remittance Comparison
+@api_router.post("/remittance/compare")
+async def compare_remittance(req: RemittanceComparison):
+    """Compare remittance costs"""
+    amount = req.amount
+    
+    # Calculate fees for different methods
+    comparisons = [
+        {
+            "method": "UPI (Google Pay / PhonePe / Paytm)",
+            "fee": 0,
+            "total_cost": amount,
+            "time": "Instant",
+            "safety": "Very High",
+            "recipient_gets": amount,
+            "savings_vs_agent": amount * 0.04  # Assuming 4% agent fee
+        },
+        {
+            "method": "NEFT (Bank Transfer)",
+            "fee": 5 if amount <= 10000 else 15,
+            "total_cost": amount + (5 if amount <= 10000 else 15),
+            "time": "2-3 hours",
+            "safety": "Very High",
+            "recipient_gets": amount,
+            "savings_vs_agent": (amount * 0.04) - (5 if amount <= 10000 else 15)
+        },
+        {
+            "method": "IMPS (Immediate Payment)",
+            "fee": 5 if amount <= 10000 else 15,
+            "total_cost": amount + (5 if amount <= 10000 else 15),
+            "time": "Instant",
+            "safety": "Very High",
+            "recipient_gets": amount,
+            "savings_vs_agent": (amount * 0.04) - (5 if amount <= 10000 else 15)
+        },
+        {
+            "method": "Money Order",
+            "fee": amount * 0.005,  # 0.5%
+            "total_cost": amount + (amount * 0.005),
+            "time": "2-3 days",
+            "safety": "High",
+            "recipient_gets": amount,
+            "savings_vs_agent": (amount * 0.04) - (amount * 0.005)
+        },
+        {
+            "method": "Local Agent / Hawala",
+            "fee": amount * 0.04,  # 4% typical
+            "total_cost": amount + (amount * 0.04),
+            "time": "Instant",
+            "safety": "Low (Risk of fraud)",
+            "recipient_gets": amount,
+            "savings_vs_agent": 0
+        }
+    ]
+    
+    # Sort by total cost
+    comparisons.sort(key=lambda x: x['total_cost'])
+    
+    return {
+        "amount": amount,
+        "destination": req.destination_state,
+        "comparisons": comparisons,
+        "recommendation": comparisons[0]['method']
+    }
+
+# Wage Tracking
+@api_router.post("/wages/add")
+async def add_wage_entry(entry: WageEntry):
+    """Add wage entry"""
+    entry_dict = entry.dict()
+    await db.wages.insert_one(entry_dict)
+    return {"id": entry.id, "message": "Wage entry added successfully"}
+
+@api_router.get("/wages/{user_id}")
+async def get_wages(user_id: str, days: int = 30):
+    """Get wage entries for user"""
+    from_date = datetime.utcnow() - timedelta(days=days)
+    wages = await db.wages.find({
+        "user_id": user_id,
+        "date": {"$gte": from_date}
+    }).sort("date", -1).to_list(100)
+    
+    for wage in wages:
+        wage.pop('_id', None)
+    
+    total = sum(w['amount'] for w in wages)
+    
+    return {
+        "wages": wages,
+        "total": total,
+        "period_days": days,
+        "average_per_day": total / days if days > 0 else 0
+    }
+
+# Government Schemes
+@api_router.get("/schemes/check")
+async def check_scheme_eligibility(
+    occupation: str,
+    income_range: str,
+    state: str
+):
+    """Check government scheme eligibility"""
+    schemes = [
+        {
+            "name": "PM Jan Dhan Yojana",
+            "description": "Free bank account with RuPay debit card and accident insurance",
+            "eligible": True,
+            "how_to_apply": "Visit any bank with Aadhaar card and one photo",
+            "benefits": ["Zero balance account", "₹10,000 overdraft facility", "₹2 lakh accident insurance"]
+        },
+        {
+            "name": "Ayushman Bharat (PMJAY)",
+            "description": "Free health insurance up to ₹5 lakh per family",
+            "eligible": income_range.lower() in ['low', 'below 15000', 'below 20000'],
+            "how_to_apply": "Check eligibility at nearest hospital or online at pmjay.gov.in",
+            "benefits": ["₹5 lakh health cover", "Cashless treatment", "No premium"]
+        },
+        {
+            "name": "e-Shram Portal",
+            "description": "National database of unorganized workers",
+            "eligible": occupation.lower() in ['construction', 'security', 'domestic', 'factory'],
+            "how_to_apply": "Register at eshram.gov.in with Aadhaar and bank account",
+            "benefits": ["₹2 lakh accident insurance", "Access to welfare schemes", "Direct benefit transfer"]
+        },
+        {
+            "name": "Employees' State Insurance (ESI)",
+            "description": "Health insurance for organized sector workers",
+            "eligible": occupation.lower() in ['factory', 'security'] and 'below 21000' in income_range.lower(),
+            "how_to_apply": "Through employer registration",
+            "benefits": ["Medical benefits", "Maternity benefits", "Disability benefits"]
+        }
+    ]
+    
+    eligible_schemes = [s for s in schemes if s['eligible']]
+    
+    return {
+        "eligible_schemes": eligible_schemes,
+        "total_eligible": len(eligible_schemes)
+    }
+
+# Scam Detection
+@api_router.post("/scams/check")
+async def check_scam(req: ScamCheck):
+    """Check if description matches known scam patterns"""
+    description_lower = req.description.lower()
+    
+    # Common scam patterns (order matters - more specific patterns first)
+    scam_patterns = [
+        {
+            "pattern": ["lottery", "prize", "won lakh", "won crore", "winner", "selected for", "claim your", "won 10", "won rs", "lottery winner"],
+            "type": "Lottery Scam",
+            "risk": "High",
+            "warning": "You can't win a lottery you didn't enter. Don't pay fees to claim fake prizes."
+        },
+        {
+            "pattern": ["instant loan", "quick loan", "loan approved", "pre-approved", "pre approved", "easy loan", "loan offer", "guaranteed loan", "no documents loan", "loan is approved", "approved loan", "loan of"],
+            "type": "Fake Loan Scheme",
+            "risk": "High",
+            "warning": "Never pay advance fees for loans. Real banks don't ask for money upfront."
+        },
+        {
+            "pattern": ["kyc update", "account blocked", "verify account", "update pan", "kyc pending", "account suspended", "verify your", "click this link", "click link", "kyc needs"],
+            "type": "Phishing / Fake KYC",
+            "risk": "High",
+            "warning": "Banks never ask for OTP or password via SMS/call. Don't click suspicious links."
+        },
+        {
+            "pattern": ["missed call", "call back", "ring and cut", "callback"],
+            "type": "Missed Call Scam",
+            "risk": "Medium",
+            "warning": "Don't call back unknown international numbers. You may be charged high fees."
+        },
+        {
+            "pattern": ["job offer", "work from home", "earn 50000", "earn money", "registration fee", "join now", "easy job", "data entry job", "part time job"],
+            "type": "Fake Job Offer",
+            "risk": "Medium",
+            "warning": "Real employers don't ask for money to give you a job. Beware of fake job offers."
+        }
+    ]
+    
+    detected_scams = []
+    for pattern_obj in scam_patterns:
+        if any(keyword in description_lower for keyword in pattern_obj['pattern']):
+            detected_scams.append(pattern_obj)
+    
+    is_scam = len(detected_scams) > 0
+    
+    return {
+        "is_likely_scam": is_scam,
+        "risk_level": detected_scams[0]['risk'] if detected_scams else "Low",
+        "scam_type": detected_scams[0]['type'] if detected_scams else None,
+        "warning": detected_scams[0]['warning'] if detected_scams else "No obvious scam patterns detected, but always be careful.",
+        "advice": "Never share OTP, passwords, or pay advance fees. Contact your bank directly if unsure."
+    }
+
+# Languages endpoint
+@api_router.get("/languages")
+async def get_languages():
+    """Get available languages"""
+    return {"languages": LANGUAGE_CONFIG}
+
+# Health check
+@api_router.get("/health")
+async def health_check():
+    return {"status": "ok", "service": "ArthaAI Backend"}
+
+# Include router
+app.include_router(api_router)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
+
+# Import for timedelta
+from datetime import timedelta
