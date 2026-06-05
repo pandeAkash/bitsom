@@ -20,8 +20,22 @@ import {
   RecordingPresets,
 } from 'expo-audio';
 import * as FileSystem from 'expo-file-system';
+import * as Haptics from 'expo-haptics';
 
 const API_BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL || 'http://localhost:8001';
+
+const triggerHaptic = (style: 'light' | 'medium' | 'success' = 'light') => {
+  if (Platform.OS === 'web') return;
+  try {
+    if (style === 'success') {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } else if (style === 'medium') {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } else {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+  } catch {}
+};
 
 export default function HomeScreen() {
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
@@ -86,6 +100,7 @@ export default function HomeScreen() {
     }
 
     try {
+      triggerHaptic('medium');
       await recorder.prepareToRecordAsync();
       recorder.record();
     } catch (err) {
@@ -96,6 +111,7 @@ export default function HomeScreen() {
 
   const stopRecordingAndProcess = async () => {
     try {
+      triggerHaptic('success');
       await recorder.stop();
       const recordingUri = recorder.uri;
 

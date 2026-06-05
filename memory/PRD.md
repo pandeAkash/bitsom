@@ -29,7 +29,57 @@ ArthaAI is the only voice-first financial companion built for India's migrant wo
 
 ## 4. Core Features (MVP Scope)
 
-### 4.1 Must-Have Features (Phase 1)
+### 4.1 Must-Have Features (Phase 1) ✅ COMPLETED
+
+#### A. Voice-First AI Chat Assistant ✅
+- Conversational AI with OpenAI Whisper (STT) + Claude (chat) + OpenAI TTS (speech)
+- 6 Indian languages supported
+- Both push-to-talk and continuous modes
+- Haptic feedback for better mobile UX
+
+#### B. Voice-Based Sign Up (Under 3 Minutes) ✅
+- Welcome screen → Language selection (6 languages)
+- Voice-guided 4-step profile setup (name, state, occupation, income)
+- Both voice AND text input options available
+- Replay voice prompts feature
+- Progress indicator (Step X of 4)
+- Auto-save to local storage + MongoDB
+- Skip option for users who want to explore first
+
+#### C. Banking Services Landing Page ✅
+- Grid of 6 services with large icons
+- Interactive forms for each service
+
+#### D. Remittance Cost Comparator ✅
+- Compare UPI/NEFT/IMPS/Money Order/Agent
+- Shows savings vs agents
+
+#### E. Scam Alert System ✅
+- 5 scam types detected
+- Risk levels and warnings
+
+### 4.2 Should-Have Features (Phase 2) ✅ COMPLETED
+
+#### F. Wage Tracker ✅
+- Daily wage logging
+- 30-day summary
+
+#### G. Government Scheme Finder ✅
+- PM Jan Dhan, Ayushman Bharat, e-Shram, ESI
+- Eligibility checker
+
+### 4.3 Enhanced Features (Phase 3) ✅ COMPLETED
+
+#### H. Bhashini API Integration ✅
+- Optional Bhashini support (Indian govt AI platform)
+- Better Indian dialect support
+- Auto-fallback to OpenAI Whisper when Bhashini credentials not set
+- To enable: Add `BHASHINI_USER_ID` and `BHASHINI_API_KEY` to `/app/backend/.env`
+
+#### I. Mobile UX Polish ✅
+- Haptic feedback on all voice interactions
+- Pulse animation during recording
+- Permission-aware UI with graceful fallback to text
 
 #### A. Voice-First AI Chat Assistant
 - **Description:** Conversational AI guide that understands and responds in 6 Indian languages

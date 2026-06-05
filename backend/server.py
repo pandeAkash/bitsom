@@ -17,6 +17,7 @@ import aiofiles
 # Import AI integrations
 from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
 from emergentintegrations.llm.openai import OpenAITextToSpeech, OpenAISpeechToText
+from bhashini_client import BhashiniClient
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -28,8 +29,13 @@ db = client[os.environ['DB_NAME']]
 
 # Initialize AI clients
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+BHASHINI_USER_ID = os.environ.get('BHASHINI_USER_ID', '')
+BHASHINI_API_KEY = os.environ.get('BHASHINI_API_KEY', '')
+BHASHINI_ENABLED = bool(BHASHINI_USER_ID and BHASHINI_API_KEY)
+
 tts_client = OpenAITextToSpeech(api_key=EMERGENT_LLM_KEY)
 stt_client = OpenAISpeechToText(api_key=EMERGENT_LLM_KEY)
+bhashini_client = BhashiniClient(user_id=BHASHINI_USER_ID, api_key=BHASHINI_API_KEY)
 
 # Language configuration
 LANGUAGE_CONFIG = {
@@ -99,35 +105,48 @@ class VoiceInteractionRequest(BaseModel):
 
 @api_router.post("/voice/transcribe")
 async def transcribe_audio(file: UploadFile = File(...), language: str = Form("hindi")):
-    """Transcribe audio to text using OpenAI Whisper via Emergent integrations"""
+    """Transcribe audio to text. Tries Bhashini first (better Indian languages), then OpenAI Whisper."""
     try:
         # Get language code
         lang_config = LANGUAGE_CONFIG.get(language, LANGUAGE_CONFIG['hindi'])
         whisper_code = lang_config['whisper_code']
         
-        # Save uploaded file temporarily
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as temp_file:
-            content = await file.read()
-            temp_file.write(content)
-            temp_file_path = temp_file.name
+        # Read file content
+        content = await file.read()
         
-        # Transcribe with Whisper via emergentintegrations
-        transcription = await stt_client.transcribe(
-            file=temp_file_path,
-            model="whisper-1",
-            language=whisper_code,
-            response_format="json"
-        )
+        # Try Bhashini first if enabled
+        provider_used = "openai_whisper"
+        text = None
         
-        # Clean up temp file
-        os.unlink(temp_file_path)
+        if BHASHINI_ENABLED:
+            try:
+                audio_b64 = base64.b64encode(content).decode('utf-8')
+                text = await bhashini_client.transcribe(audio_b64, language=language)
+                if text:
+                    provider_used = "bhashini"
+            except Exception as e:
+                logging.warning(f"Bhashini failed, falling back to Whisper: {e}")
         
-        # Extract text from response
-        text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+        # Fall back to OpenAI Whisper
+        if not text:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as temp_file:
+                temp_file.write(content)
+                temp_file_path = temp_file.name
+            
+            transcription = await stt_client.transcribe(
+                file=temp_file_path,
+                model="whisper-1",
+                language=whisper_code,
+                response_format="json"
+            )
+            
+            os.unlink(temp_file_path)
+            text = transcription.text if hasattr(transcription, 'text') else str(transcription)
         
         return {
             "text": text,
-            "language": language
+            "language": language,
+            "provider": provider_used
         }
     
     except Exception as e:
@@ -178,19 +197,33 @@ async def chat_with_ai(text: str = Form(...), language: str = Form("hindi"),
 
 @api_router.post("/voice/synthesize")
 async def synthesize_speech(text: str = Form(...), language: str = Form("hindi")):
-    """Convert text to speech using OpenAI TTS via Emergent integrations"""
+    """Convert text to speech. Tries Bhashini first (Indian voices), then OpenAI TTS."""
     try:
-        # Generate speech via emergentintegrations
-        audio_base64 = await tts_client.generate_speech_base64(
-            text=text,
-            model="tts-1",
-            voice="alloy",
-            response_format="mp3"
-        )
+        provider_used = "openai_tts"
+        audio_base64 = None
+        
+        # Try Bhashini first if enabled
+        if BHASHINI_ENABLED:
+            try:
+                audio_base64 = await bhashini_client.synthesize(text, language=language)
+                if audio_base64:
+                    provider_used = "bhashini"
+            except Exception as e:
+                logging.warning(f"Bhashini TTS failed, falling back to OpenAI: {e}")
+        
+        # Fall back to OpenAI TTS
+        if not audio_base64:
+            audio_base64 = await tts_client.generate_speech_base64(
+                text=text,
+                model="tts-1",
+                voice="alloy",
+                response_format="mp3"
+            )
         
         return {
             "audio_base64": audio_base64,
-            "mime_type": "audio/mpeg"
+            "mime_type": "audio/mpeg",
+            "provider": provider_used
         }
     
     except Exception as e:
@@ -490,6 +523,89 @@ async def check_scam(req: ScamCheck):
 async def get_languages():
     """Get available languages"""
     return {"languages": LANGUAGE_CONFIG}
+
+# Config endpoint - exposes provider info to frontend
+@api_router.get("/config")
+async def get_config():
+    """Get backend configuration including AI provider status"""
+    return {
+        "ai_providers": {
+            "speech_to_text": "bhashini_with_whisper_fallback" if BHASHINI_ENABLED else "openai_whisper",
+            "text_to_speech": "bhashini_with_openai_fallback" if BHASHINI_ENABLED else "openai_tts",
+            "conversation": "claude_sonnet_4.6",
+            "bhashini_enabled": BHASHINI_ENABLED
+        },
+        "supported_languages": list(LANGUAGE_CONFIG.keys()),
+        "features": {
+            "voice_chat": True,
+            "remittance_comparator": True,
+            "scam_detection": True,
+            "wage_tracking": True,
+            "scheme_finder": True,
+            "voice_onboarding": True
+        }
+    }
+
+# Onboarding voice prompts
+ONBOARDING_PROMPTS = {
+    'hindi': {
+        'welcome': 'नमस्ते! मैं ArthaAI हूं, आपका बैंकिंग साथी। मैं आपकी प्रोफाइल बनाने में मदद करूंगा। यह बस तीन मिनट लगेगा।',
+        'ask_name': 'सबसे पहले, अपना नाम बताइए।',
+        'ask_state': 'अब बताइए, आप किस राज्य से हैं? जैसे बिहार, ओडिशा, या कोई और राज्य।',
+        'ask_occupation': 'आप क्या काम करते हैं? जैसे security guard, construction worker, या कोई और काम।',
+        'ask_income': 'आप महीने में लगभग कितना कमाते हैं? जैसे दस हज़ार, पंद्रह हज़ार, बीस हज़ार रुपये।',
+        'complete': 'बहुत बढ़िया! आपकी प्रोफाइल बन गई है। अब आप ArthaAI का उपयोग कर सकते हैं।'
+    },
+    'bengali': {
+        'welcome': 'নমস্কার! আমি ArthaAI, আপনার ব্যাংকিং সঙ্গী। আমি আপনার প্রোফাইল তৈরি করতে সাহায্য করব। এটি মাত্র তিন মিনিট সময় নেবে।',
+        'ask_name': 'প্রথমে, আপনার নাম বলুন।',
+        'ask_state': 'এখন বলুন, আপনি কোন রাজ্য থেকে?',
+        'ask_occupation': 'আপনি কী কাজ করেন?',
+        'ask_income': 'আপনি মাসে কত উপার্জন করেন?',
+        'complete': 'খুব ভালো! আপনার প্রোফাইল তৈরি হয়েছে।'
+    },
+    'tamil': {
+        'welcome': 'வணக்கம்! நான் ArthaAI, உங்கள் வங்கி துணை। உங்கள் சுயவிவரத்தை உருவாக்க உதவுவேன். இது மூன்று நிமிடம் ஆகும்।',
+        'ask_name': 'முதலில், உங்கள் பெயரைச் சொல்லுங்கள்।',
+        'ask_state': 'நீங்கள் எந்த மாநிலத்திலிருந்து வந்தீர்கள்?',
+        'ask_occupation': 'நீங்கள் என்ன வேலை செய்கிறீர்கள்?',
+        'ask_income': 'நீங்கள் மாதம் எவ்வளவு சம்பாதிக்கிறீர்கள்?',
+        'complete': 'நன்று! உங்கள் சுயவிவரம் உருவாக்கப்பட்டது।'
+    },
+    'odia': {
+        'welcome': 'ନମସ୍କାର! ମୁଁ ArthaAI। ମୁଁ ଆପଣଙ୍କ ପ୍ରୋଫାଇଲ୍ ତିଆରି କରିବାରେ ସାହାଯ୍ୟ କରିବି।',
+        'ask_name': 'ପ୍ରଥମେ, ଆପଣଙ୍କ ନାମ କୁହନ୍ତୁ।',
+        'ask_state': 'ଆପଣ କେଉଁ ରାଜ୍ୟରୁ ଆସିଛନ୍ତି?',
+        'ask_occupation': 'ଆପଣ କଣ କାମ କରନ୍ତି?',
+        'ask_income': 'ଆପଣ ମାସରେ କେତେ ରୋଜଗାର କରନ୍ତି?',
+        'complete': 'ବହୁତ ଭଲ! ଆପଣଙ୍କ ପ୍ରୋଫାଇଲ୍ ତିଆରି ହୋଇଛି।'
+    },
+    'bhojpuri': {
+        'welcome': 'नमस्ते! हम ArthaAI बानी, राउर बैंकिंग साथी। हम राउर प्रोफाइल बनाई में मदद करब।',
+        'ask_name': 'पहिले, अपन नाम बताईं।',
+        'ask_state': 'राउआ केहऽन राज्य से बानी?',
+        'ask_occupation': 'राउआ का काम करेनी?',
+        'ask_income': 'राउआ महीना में कितना कमाईल?',
+        'complete': 'बहुत बढ़िया! राउर प्रोफाइल बन गईल बा।'
+    },
+    'meitei': {
+        'welcome': 'Khurumjari! Eihak ArthaAI ni, nahakki banking saathi. Profile semba lakkani.',
+        'ask_name': 'Ahanba, nahakki ming hai bo.',
+        'ask_state': 'Nahak karamba state da leiba?',
+        'ask_occupation': 'Nahak kari thabak tou-i?',
+        'ask_income': 'Nahak tha amada karamna senphangi?',
+        'complete': 'Phajei! Nahakki profile sembire.'
+    }
+}
+
+@api_router.get("/onboarding/prompts/{language}")
+async def get_onboarding_prompts(language: str):
+    """Get voice onboarding prompts for selected language"""
+    prompts = ONBOARDING_PROMPTS.get(language, ONBOARDING_PROMPTS['hindi'])
+    return {
+        "language": language,
+        "prompts": prompts
+    }
 
 # Health check
 @api_router.get("/health")
