@@ -114,6 +114,16 @@ async def transcribe_audio(file: UploadFile = File(...), language: str = Form("h
         # Read file content
         content = await file.read()
         
+        if not content or len(content) < 100:
+            raise HTTPException(status_code=400, detail="Audio file is empty or too short")
+        
+        # Determine file extension from upload (default to m4a)
+        original_filename = file.filename or "recording.m4a"
+        ext = os.path.splitext(original_filename)[1].lower() or ".m4a"
+        # Whisper supports: mp3, mp4, mpeg, mpga, m4a, wav, webm, flac, ogg
+        if ext not in [".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm", ".flac", ".ogg"]:
+            ext = ".m4a"
+        
         # Try Bhashini first if enabled
         provider_used = "openai_whisper"
         text = None
@@ -129,19 +139,25 @@ async def transcribe_audio(file: UploadFile = File(...), language: str = Form("h
         
         # Fall back to OpenAI Whisper
         if not text:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as temp_file:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as temp_file:
                 temp_file.write(content)
                 temp_file_path = temp_file.name
             
-            transcription = await stt_client.transcribe(
-                file=temp_file_path,
-                model="whisper-1",
-                language=whisper_code,
-                response_format="json"
-            )
-            
-            os.unlink(temp_file_path)
-            text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+            try:
+                # Open as file object - litellm needs a file-like object, not just a path string
+                with open(temp_file_path, "rb") as audio_file:
+                    transcription = await stt_client.transcribe(
+                        file=audio_file,
+                        model="whisper-1",
+                        language=whisper_code,
+                        response_format="json"
+                    )
+                text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+            finally:
+                try:
+                    os.unlink(temp_file_path)
+                except Exception:
+                    pass
         
         return {
             "text": text,
@@ -149,6 +165,8 @@ async def transcribe_audio(file: UploadFile = File(...), language: str = Form("h
             "provider": provider_used
         }
     
+    except HTTPException:
+        raise
     except Exception as e:
         logging.error(f"Transcription error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
@@ -248,15 +266,28 @@ async def voice_interaction(
             temp_file.write(content)
             temp_file_path = temp_file.name
         
-        transcription = await stt_client.transcribe(
-            file=temp_file_path,
-            model="whisper-1",
-            language=whisper_code,
-            response_format="json"
-        )
+        if not content or len(content) < 100:
+            try:
+                os.unlink(temp_file_path)
+            except Exception:
+                pass
+            raise HTTPException(status_code=400, detail="Audio file is empty or too short")
         
-        os.unlink(temp_file_path)
-        user_text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+        try:
+            # Open file as binary - litellm needs a file-like object
+            with open(temp_file_path, "rb") as audio_file:
+                transcription = await stt_client.transcribe(
+                    file=audio_file,
+                    model="whisper-1",
+                    language=whisper_code,
+                    response_format="json"
+                )
+            user_text = transcription.text if hasattr(transcription, 'text') else str(transcription)
+        finally:
+            try:
+                os.unlink(temp_file_path)
+            except Exception:
+                pass
         
         # Step 2: Get AI response
         system_prompt = SYSTEM_PROMPTS.get(language, SYSTEM_PROMPTS['hindi'])

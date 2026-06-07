@@ -226,12 +226,29 @@ export default function OnboardingScreen() {
         if (result.status === 200) {
           const data = JSON.parse(result.body);
           transcribedText = data.text || '';
+        } else {
+          console.error('Transcribe failed:', result.status, result.body);
+          let errMsg = 'Voice recognition failed. Please try text input.';
+          try {
+            const errData = JSON.parse(result.body);
+            if (errData.detail) errMsg = errData.detail;
+          } catch {}
+          Alert.alert('Voice Error', errMsg);
+          return;
         }
       } else {
         const audioResp = await fetch(uri);
         const blob = await audioResp.blob();
+        if (blob.size < 500) {
+          Alert.alert('Recording too short', 'Please speak for at least 1 second.');
+          return;
+        }
+        const mimeType = blob.type || 'audio/webm';
+        const ext = mimeType.includes('mp4') || mimeType.includes('m4a') ? 'm4a' :
+                    mimeType.includes('mpeg') || mimeType.includes('mp3') ? 'mp3' :
+                    mimeType.includes('wav') ? 'wav' : 'webm';
         const fd = new FormData();
-        fd.append('file', blob, 'recording.webm');
+        fd.append('file', blob, `recording.${ext}`);
         fd.append('language', selectedLanguage);
         const apiResp = await fetch(`${API_BASE_URL}/api/voice/transcribe`, {
           method: 'POST',
@@ -240,6 +257,14 @@ export default function OnboardingScreen() {
         if (apiResp.ok) {
           const data = await apiResp.json();
           transcribedText = data.text || '';
+        } else {
+          let errMsg = 'Voice recognition failed. Please try text input.';
+          try {
+            const errData = await apiResp.json();
+            if (errData.detail) errMsg = errData.detail;
+          } catch {}
+          Alert.alert('Voice Error', errMsg);
+          return;
         }
       }
 

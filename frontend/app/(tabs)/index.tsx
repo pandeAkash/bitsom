@@ -143,8 +143,13 @@ export default function HomeScreen() {
         );
 
         if (uploadResult.status !== 200) {
-          console.error('Upload failed:', uploadResult.body);
-          Alert.alert('Error', 'Failed to process your voice. Please try again.');
+          console.error('Upload failed:', uploadResult.status, uploadResult.body);
+          let errMsg = 'Failed to process your voice. Please try again.';
+          try {
+            const errData = JSON.parse(uploadResult.body);
+            if (errData.detail) errMsg = errData.detail;
+          } catch {}
+          Alert.alert('Voice Processing Error', errMsg);
           return;
         }
 
@@ -164,8 +169,19 @@ export default function HomeScreen() {
         // Web: Use fetch with FormData
         const response = await fetch(recordingUri);
         const blob = await response.blob();
+        
+        if (blob.size < 500) {
+          Alert.alert('Recording too short', 'Please record for at least 1 second and speak clearly.');
+          return;
+        }
+        
         const formData = new FormData();
-        formData.append('file', blob, 'recording.webm');
+        // Detect mime type for proper extension
+        const mimeType = blob.type || 'audio/webm';
+        const ext = mimeType.includes('mp4') || mimeType.includes('m4a') ? 'm4a' :
+                    mimeType.includes('mpeg') || mimeType.includes('mp3') ? 'mp3' :
+                    mimeType.includes('wav') ? 'wav' : 'webm';
+        formData.append('file', blob, `recording.${ext}`);
         formData.append('language', selectedLanguage);
         formData.append('user_id', 'demo-user');
         formData.append('session_id', 'default-session');
@@ -176,7 +192,13 @@ export default function HomeScreen() {
         });
 
         if (!apiResponse.ok) {
-          throw new Error('Upload failed');
+          let errMsg = 'Failed to process your voice. Please try again.';
+          try {
+            const errData = await apiResponse.json();
+            if (errData.detail) errMsg = errData.detail;
+          } catch {}
+          Alert.alert('Voice Processing Error', errMsg);
+          return;
         }
 
         const responseData = await apiResponse.json();
